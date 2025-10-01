@@ -1,8 +1,6 @@
 import random
 import pywhatkit as kit
-from fastapi import FastAPI, HTTPException, Depends, status, Request
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, HTTPException, Depends, status
 from pydantic import BaseModel,Field
 from datetime import datetime, timedelta
 from jose import jwt, JWTError
@@ -11,33 +9,6 @@ from pymongo import MongoClient
 from bson import ObjectId
 
 app = FastAPI()
-
-# Add CORS middleware
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],  # In production, specify your frontend URL
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["*"],
-)
-
-# Add middleware to handle OPTIONS requests globally
-@app.middleware("http")
-async def cors_handler(request: Request, call_next):
-    if request.method == "OPTIONS":
-        response = JSONResponse({"message": "OK"})
-        response.headers["Access-Control-Allow-Origin"] = "*"
-        response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
-        response.headers["Access-Control-Allow-Headers"] = "*"
-        response.headers["Access-Control-Allow-Credentials"] = "true"
-        return response
-    
-    response = await call_next(request)
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
-    response.headers["Access-Control-Allow-Headers"] = "*"
-    response.headers["Access-Control-Allow-Credentials"] = "true"
-    return response
 
 SECRET_KEY = "qwaszxerdfcvtyghbnuijkm,opl;./"
 ALGORITHM = "HS256"
@@ -54,12 +25,16 @@ class OTPVerifyRequest(BaseModel):
     otp: str
 
 def generate_otp():
-    return str(random.randint(1000, 9999))
+    return str(random.randint(100000, 999999))
 
 def create_access_token(data: dict):
     to_encode = data.copy()
     expire = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     to_encode.update({"exp": expire})
+    if to_encode.get("sub") == "+916362113889":  # Replace with real admin number/check
+        to_encode.update({"role": "admin"})
+    else:
+        to_encode.update({"role": "user"})
     encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
     return encoded_jwt
 
@@ -84,7 +59,6 @@ async def get_current_user(token: str = Depends(oauth2_scheme)):
 
 @app.post("/send-otp/")
 def send_otp(request: OTPRequest):
-    print(request.phone_number)
     otp = generate_otp()
     otp_store[request.phone_number] = otp
     try:
@@ -112,6 +86,41 @@ def verify_otp(request: OTPVerifyRequest):
 async def protected_route(current_user: dict = Depends(get_current_user)):
     return {"message": "Welcome!", "user": current_user}
 
+async def get_current_admin_user(token: str = Depends(oauth2_scheme)):
+    payload = verify_token(token)
+    if payload is None or payload.get("role") != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin privileges required"
+        )
+    return payload
+
+@app.post("/admin/doctors")
+async def admin_add_doctor(doctor_doc: dict, admin_user: dict = Depends(get_current_admin_user)):
+    doctor_doc["created_at"] = datetime.utcnow()
+    doctor_doc["updated_at"] = datetime.utcnow()
+    result = doctors.insert_one(doctor_doc)
+    return {"doctor_id": str(result.inserted_id), "message": "Doctor added by admin"}
+
+@app.put("/admin/doctors/{doctor_id}")
+async def admin_update_doctor(doctor_id: str, update_fields: dict, admin_user: dict = Depends(get_current_admin_user)):
+    count = update_doctor(doctor_id, update_fields)
+    if count == 0:
+        raise HTTPException(status_code=404, detail="Doctor not found or no changes made")
+    return {"message": "Doctor updated by admin"}
+
+@app.delete("/admin/doctors/{doctor_id}")
+async def admin_delete_doctor(doctor_id: str, admin_user: dict = Depends(get_current_admin_user)):
+    count = delete_doctor(doctor_id)
+    if count == 0:
+        raise HTTPException(status_code=404, detail="Doctor not found")
+    return {"message": "Doctor deleted by admin"}
+
+@app.get("/admin/appointments")
+async def admin_view_appointments(admin_user: dict = Depends(get_current_admin_user)):
+    all_appointments = list(appointments.find({}))
+    return {"appointments": all_appointments}
+
 # mongodb database
 
 client=MongoClient("mongodb://localhost:27017")
@@ -123,33 +132,7 @@ appointments = db["appointments"]
 all_patient_ids = [str(doc['_id']) for doc in patients.find({}, {'_id': 1})]
 all_doctors_ids = [str(doc['_id']) for doc in doctors.find({},{'_id':1})]
 all_appoinment_ids = [str(doc['_id'] for doc in appointments.find({},{'_id':1}))]
-#functions to update the collections
 
-def update_doctor(doctor_id, update_fields):
-    update_fields["updated_at"] = datetime.utcnow()
-    result = doctors.update_one(
-        {"_id": ObjectId(doctor_id)},
-        {"$set": update_fields}
-    )
-    return result.modified_count
-
-def update_patient(patient_id, update_fields):
-    update_fields["updated_at"] = datetime.utcnow()
-    result = patients.update_one(
-        {"_id": ObjectId(patient_id)},
-        {"$set": update_fields}
-    )
-    return result.modified_count
-
-def update_appointment(appointment_id, update_fields):
-    update_fields["updated_at"] = datetime.utcnow()
-    result = appointments.update_one(
-        {"_id": ObjectId(appointment_id)},
-        {"$set": update_fields}
-    )
-    return result.modified_count
-
-#to insert one data into the table
 patient_doc = {
     "name": "Jane Smith",
     "age": 30,
@@ -197,23 +180,29 @@ doctor_doc = {
     "updated_at": datetime.utcnow()
 }
 
-def insert_doctor(doctor_doc):
-    doctor_doc["created_at"] = datetime.utcnow()
-    doctor_doc["updated_at"] = datetime.utcnow()
-    result = doctors.insert_one(doctor_doc)
-    return result.inserted_id
+def update_doctor(doctor_id, update_fields):
+    update_fields["updated_at"] = datetime.utcnow()
+    result = doctors.update_one(
+        {"_id": ObjectId(doctor_id)},
+        {"$set": update_fields}
+    )
+    return result.modified_count
 
-def insert_patient(patient_doc):
-    patient_doc["created_at"] = datetime.utcnow()
-    patient_doc["updated_at"] = datetime.utcnow()
-    result = patients.insert_one(patient_doc)
-    return result.inserted_id
+def update_patient(patient_id, update_fields):
+    update_fields["updated_at"] = datetime.utcnow()
+    result = patients.update_one(
+        {"_id": ObjectId(patient_id)},
+        {"$set": update_fields}
+    )
+    return result.modified_count
 
-def insert_appointment(appointment_doc):
-    appointment_doc["created_at"] = datetime.utcnow()
-    appointment_doc["updated_at"] = datetime.utcnow()
-    result = appointments.insert_one(appointment_doc)
-    return result.inserted_id
+def update_appointment(appointment_id, update_fields):
+    update_fields["updated_at"] = datetime.utcnow()
+    result = appointments.update_one(
+        {"_id": ObjectId(appointment_id)},
+        {"$set": update_fields}
+    )
+    return result.modified_count
 
 def delete_doctor(doctor_id):
     result = doctors.delete_one({"_id": ObjectId(doctor_id)})
@@ -266,7 +255,7 @@ class AppointmentApproveRequest(BaseModel):
 @app.post("/approve_appointment/")
 async def approve_appointment(
     request: AppointmentApproveRequest,
-    current_user: dict = Depends(get_current_user)
+    admin_user: dict = Depends(get_current_admin_user)  # restrict to admin
 ):
     # Ensure appointment exists
     appointment = appointments.find_one({"_id": ObjectId(request.appointment_id)})
@@ -279,133 +268,38 @@ async def approve_appointment(
         {"$set": {"status": "Approved", "updated_at": datetime.utcnow()}}
     )
     if result.modified_count == 0:
-        raise HTTPException(status_code=400, detail="Unable to approve appointment")
+        raise HTTPException(status_code=400, detail="Unable to approve appointment") 
+
+
+    # Find the patient's phone number
+    patient = patients.find_one({"_id": ObjectId(appointment["patient_id"])})
+    if not patient:
+        raise HTTPException(status_code=404, detail="Associated patient not found")
+
+
+    phone_number = patient["contact_info"]["phone"]
+
+
+    # Format the time slot for the message
+    slot_dt = appointment["appointment_date"]
+    slot_str = slot_dt.strftime('%Y-%m-%d %H:%M')
+
+
+    whatsapp_message = f"Your appointment is confirmed for {slot_str}. Thank you for booking with us!"
+
+
+    try:
+        kit.sendwhatmsg_instantly(
+            phone_no=phone_number,
+            message=whatsapp_message,
+            wait_time=15,
+            tab_close=True,
+            close_time=3
+        )
+    except Exception as e:
+        # Optionally, log or return partial success with warning
+        raise HTTPException(status_code=500, detail=f"Appointment approved but WhatsApp message failed: {str(e)}")
+
+
+    return {"message": "Appointment approved and confirmation sent via WhatsApp"}
     
-    return {"message": "Appointment approved successfully"}
-
-# Additional endpoints for frontend integration
-
-@app.get("/clinics/")
-async def get_clinics():
-    """Get all clinics formatted for frontend display"""
-    # This would typically fetch from a clinics collection
-    # For now, return mock data that matches the frontend expectations
-    clinics = [
-        {
-            "id": "1",
-            "name": "MedCare General Clinic",
-            "type": "General Medicine",
-            "rating": 4.8,
-            "distance": 1.2,
-            "address": "123 Health Street, Medical District",
-            "is_open": True,
-            "next_available": "2:30 PM",
-            "specialties": ["General", "Cardiology"],
-            "phone": "+1 234-567-8901",
-        },
-        {
-            "id": "2",
-            "name": "Dental Care Plus",
-            "type": "Dental",
-            "rating": 4.6,
-            "distance": 2.1,
-            "address": "456 Smile Avenue, Downtown",
-            "is_open": False,
-            "next_available": "Tomorrow 9:00 AM",
-            "specialties": ["Dental", "Orthodontics"],
-            "phone": "+1 234-567-8902",
-        },
-        {
-            "id": "3",
-            "name": "Eye Vision Center",
-            "type": "Ophthalmology",
-            "rating": 4.9,
-            "distance": 0.8,
-            "address": "789 Vision Boulevard, Central",
-            "is_open": True,
-            "next_available": "4:15 PM",
-            "specialties": ["Ophthalmology", "Optometry"],
-            "phone": "+1 234-567-8903",
-        },
-        {
-            "id": "4",
-            "name": "Pediatric Health Hub",
-            "type": "Pediatrics",
-            "rating": 4.7,
-            "distance": 3.5,
-            "address": "321 Kids Lane, Family District",
-            "is_open": True,
-            "next_available": "1:45 PM",
-            "specialties": ["Pediatrics", "Immunization"],
-            "phone": "+1 234-567-8904",
-        },
-    ]
-    return clinics
-
-@app.get("/patients/")
-async def get_patients(current_user: dict = Depends(get_current_user)):
-    """Get all patients"""
-    patient_list = list(patients.find())
-    for patient in patient_list:
-        patient['_id'] = str(patient['_id'])
-    return patient_list
-
-@app.get("/patients/{patient_id}")
-async def get_patient(patient_id: str, current_user: dict = Depends(get_current_user)):
-    """Get a specific patient"""
-    patient = patients.find_one({"_id": ObjectId(patient_id)})
-    if patient is None:
-        raise HTTPException(status_code=404, detail="Patient not found")
-    patient['_id'] = str(patient['_id'])
-    return patient
-
-@app.post("/patients/")
-async def create_patient(patient_data: dict, current_user: dict = Depends(get_current_user)):
-    """Create a new patient"""
-    patient_data["created_at"] = datetime.utcnow()
-    patient_data["updated_at"] = datetime.utcnow()
-    result = patients.insert_one(patient_data)
-    return {"id": str(result.inserted_id), "message": "Patient created successfully"}
-
-@app.get("/doctors/")
-async def get_doctors(current_user: dict = Depends(get_current_user)):
-    """Get all doctors"""
-    doctor_list = list(doctors.find())
-    for doctor in doctor_list:
-        doctor['_id'] = str(doctor['_id'])
-    return doctor_list
-
-@app.get("/doctors/{doctor_id}")
-async def get_doctor(doctor_id: str, current_user: dict = Depends(get_current_user)):
-    """Get a specific doctor"""
-    doctor = doctors.find_one({"_id": ObjectId(doctor_id)})
-    if doctor is None:
-        raise HTTPException(status_code=404, detail="Doctor not found")
-    doctor['_id'] = str(doctor['_id'])
-    return doctor
-
-@app.post("/doctors/")
-async def create_doctor(doctor_data: dict, current_user: dict = Depends(get_current_user)):
-    """Create a new doctor"""
-    doctor_data["created_at"] = datetime.utcnow()
-    doctor_data["updated_at"] = datetime.utcnow()
-    result = doctors.insert_one(doctor_data)
-    return {"id": str(result.inserted_id), "message": "Doctor created successfully"}
-
-@app.get("/appointments/")
-async def get_appointments(current_user: dict = Depends(get_current_user)):
-    """Get all appointments"""
-    appointment_list = list(appointments.find())
-    for appointment in appointment_list:
-        appointment['_id'] = str(appointment['_id'])
-    return appointment_list
-
-@app.get("/appointments/{appointment_id}")
-async def get_appointment(appointment_id: str, current_user: dict = Depends(get_current_user)):
-    """Get a specific appointment"""
-    appointment = appointments.find_one({"_id": ObjectId(appointment_id)})
-    if appointment is None:
-        raise HTTPException(status_code=404, detail="Appointment not found")
-    appointment['_id'] = str(appointment['_id'])
-    return appointment
-
